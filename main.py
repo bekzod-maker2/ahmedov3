@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import os
-
 import aiosqlite
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -24,7 +23,6 @@ DEFAULT_WELCOME = (
     "🎉 <b>Tabriklaymiz!</b>\n\n"
     "Siz barcha kanallarga a'zo bo'ldingiz. Botdan to'liq foydalanishingiz mumkin."
 )
-
 NOT_JOINED_MSG = (
     "❌ Siz shu guruhlarga qo'shilmadingiz, iltimos guruhlarga qo'shilib "
     "keyin savollaringizni bering.\n\n"
@@ -88,18 +86,28 @@ async def delete_channel(cid: int):
     await db.commit()
 
 
-async def get_welcome() -> str:
-    cur = await db.execute("SELECT value FROM settings WHERE key='welcome'")
-    row = await cur.fetchone()
-    return row[0] if row else DEFAULT_WELCOME
+async def get_welcome() -> tuple[str, str | None]:
+    cur = await db.execute(
+        "SELECT key, value FROM settings WHERE key IN ('welcome', 'welcome_photo')"
+    )
+    rows = dict(await cur.fetchall())
+    return rows.get("welcome", DEFAULT_WELCOME), rows.get("welcome_photo")
 
 
-async def set_welcome(text: str):
+async def set_welcome(text: str, photo_id: str | None = None):
     await db.execute(
         "INSERT INTO settings(key, value) VALUES('welcome', ?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (text,),
     )
+    if photo_id:
+        await db.execute(
+            "INSERT INTO settings(key, value) VALUES('welcome_photo', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (photo_id,),
+        )
+    else:
+        await db.execute("DELETE FROM settings WHERE key='welcome_photo'")
     await db.commit()
 
 
@@ -144,6 +152,14 @@ async def not_joined(bot: Bot, user_id: int):
     return missing
 
 
+async def send_welcome(target: Message):
+    text, photo_id = await get_welcome()
+    if photo_id:
+        await target.answer_photo(photo=photo_id, caption=text)
+    else:
+        await target.answer(text)
+
+
 def channels_kb(channels):
     kb = InlineKeyboardBuilder()
     for ch in channels:
@@ -186,7 +202,7 @@ async def cmd_start(message: Message, bot: Bot):
         )
     else:
         await mark_verified(message.from_user.id)
-        await message.answer(await get_welcome())
+        await send_welcome(message)
 
 
 @user_router.callback_query(F.data == "check_sub")
@@ -205,7 +221,7 @@ async def check_sub(call: CallbackQuery, bot: Bot):
         await call.message.delete()
     except Exception:
         pass
-    await call.message.answer(await get_welcome())  # ← admin tahrirlaydigan xabar
+    await send_welcome(call.message)  # ← admin tahrirlaydigan xabar
 
 
 @user_router.message(F.chat.type == "private")
@@ -215,13 +231,10 @@ async def any_user_message(message: Message, bot: Bot):
     await upsert_user(message.from_user.id, message.from_user.full_name)
     missing = await not_joined(bot, message.from_user.id)
     if missing:
-        await message.answer(
-            NOT_JOINED_MSG,
-            reply_markup=channels_kb(missing),
-        )
+        await message.answer(NOT_JOINED_MSG, reply_markup=channels_kb(missing))
     else:
         await mark_verified(message.from_user.id)
-        await message.answer(await get_welcome())
+        await send_welcome(message)
 
 
 # ───────────────────────── ADMIN HANDLERS ─────────────────────────
@@ -281,7 +294,6 @@ async def adm_add_channel(message: Message, state: FSMContext, bot: Bot):
     if not chat:
         await message.answer("❌ Kanalni aniqlab bo'lmadi, qayta urining.", reply_markup=back_kb())
         return
-
     try:
         me = await bot.get_chat_member(chat.id, bot.id)
         if me.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
@@ -292,7 +304,6 @@ async def adm_add_channel(message: Message, state: FSMContext, bot: Bot):
             reply_markup=back_kb(),
         )
         return
-
     if chat.username:
         url = f"https://t.me/{chat.username}"
     else:
@@ -302,7 +313,6 @@ async def adm_add_channel(message: Message, state: FSMContext, bot: Bot):
                 url = await bot.export_chat_invite_link(chat.id)
             except Exception:
                 url = None
-
     if url:
         await add_channel(chat.id, chat.title or str(chat.id), url)
         await state.clear()
@@ -331,7 +341,8 @@ async def adm_list(call: CallbackQuery):
     channels = await get_channels()
     if not channels:
         await call.message.edit_text("Hozircha kanal yo'q.", reply_markup=back_kb())
-        return await call.answer()
+        return
+    await call.answer()
     kb = InlineKeyboardBuilder()
     for ch in channels:
         kb.button(text=f"🗑 {ch['title']}", callback_data=f"adm:del:{ch['id']}")
@@ -355,25 +366,41 @@ async def adm_del(call: CallbackQuery):
 async def adm_edit(call: CallbackQuery, state: FSMContext):
     await state.set_state(EditMsg.waiting_text)
     await call.message.edit_text(
-        "✏️ Yangi xabar matnini yuboring.\n"
+        "✏️ Yangi xabar matnini yuboring (yoki <b>rasm bilan birga</b> matn yuboring).\n"
         "Formatlash (qalin, kursiv, havola, emoji) saqlanadi.\n\n"
         "<b>Hozirgi xabar:</b>",
     )
-    await call.message.answer(await get_welcome(), reply_markup=back_kb())
+    text, photo_id = await get_welcome()
+    if photo_id:
+        await call.message.answer_photo(photo=photo_id, caption=text, reply_markup=back_kb())
+    else:
+        await call.message.answer(text, reply_markup=back_kb())
     await call.answer()
 
 
-@admin_router.message(EditMsg.waiting_text, F.text)
+@admin_router.message(EditMsg.waiting_text, F.photo | F.text)
 async def adm_edit_save(message: Message, state: FSMContext):
-    await set_welcome(message.html_text)
-    await state.clear()
-    await message.answer("✅ Saqlandi. Ko'rinishi:")
-    await message.answer(message.html_text, reply_markup=admin_menu_kb())
+    if message.photo:
+        photo_id = message.photo[-1].file_id
+        caption = message.html_text or ""
+        await set_welcome(caption, photo_id)
+        await state.clear()
+        await message.answer("✅ Rasm va matn saqlandi. Ko'rinishi:")
+        await message.answer_photo(photo=photo_id, caption=caption, reply_markup=admin_menu_kb())
+    else:
+        await set_welcome(message.html_text, None)
+        await state.clear()
+        await message.answer("✅ Matn saqlandi. Ko'rinishi:")
+        await message.answer(message.html_text, reply_markup=admin_menu_kb())
 
 
 @admin_router.callback_query(F.data == "adm:preview")
 async def adm_preview(call: CallbackQuery):
-    await call.message.answer(await get_welcome(), reply_markup=back_kb())
+    text, photo_id = await get_welcome()
+    if photo_id:
+        await call.message.answer_photo(photo=photo_id, caption=text, reply_markup=back_kb())
+    else:
+        await call.message.answer(text, reply_markup=back_kb())
     await call.answer()
 
 
